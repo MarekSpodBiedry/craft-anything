@@ -13,7 +13,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -1031,13 +1031,26 @@ fn core_archive_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                                 Ok(m) if m.is_file() && collected.saturating_add(m.len()) > p.max_bytes => {
                                     members.push((e.path.clone(), Member::Skip("file count or size limit reached".into())));
                                 }
-                                Ok(m) if m.is_file() => match std::fs::read(&src) {
-                                    Ok(b) => {
-                                        collected = collected.saturating_add(b.len() as u64);
-                                        members.push((e.path.clone(), Member::Owned(b)));
+                                Ok(m) if m.is_file() => {
+                                    // Read at most the remaining budget plus one byte, so a file that grows
+                                    // after its metadata was checked cannot be read whole past the limit.
+                                    let room = p.max_bytes.saturating_sub(collected);
+                                    let read = std::fs::File::open(&src).and_then(|f| {
+                                        let mut b = Vec::new();
+                                        f.take(room.saturating_add(1)).read_to_end(&mut b)?;
+                                        Ok(b)
+                                    });
+                                    match read {
+                                        Ok(b) if b.len() as u64 > room => {
+                                            members.push((e.path.clone(), Member::Skip("file count or size limit reached".into())));
+                                        }
+                                        Ok(b) => {
+                                            collected = collected.saturating_add(b.len() as u64);
+                                            members.push((e.path.clone(), Member::Owned(b)));
+                                        }
+                                        Err(err) => members.push((e.path.clone(), Member::Skip(err.to_string()))),
                                     }
-                                    Err(err) => members.push((e.path.clone(), Member::Skip(err.to_string()))),
-                                },
+                                }
                                 _ => members.push((e.path.clone(), Member::Skip("unpacked file not found beside the archive".into()))),
                             }
                         }
