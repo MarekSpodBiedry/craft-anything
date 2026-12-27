@@ -634,22 +634,61 @@ pub(crate) fn safe_components(name: &str) -> Result<Vec<String>, &'static str> {
 /// The files and folders a ZIP extraction has planned to write, by normalized path components.
 /// A name clashes when it is planned already, or when it would need a planned file as a folder
 /// (or a planned folder as a file).
+///
+/// The plan is a trie of components, so each planned component is retained once. Keeping every
+/// prefix as its own list would cost O(n²) for a member with n components, and a ZIP name can
+/// hold tens of thousands of them. The trie is an arena with indices, so it never recurses.
 #[derive(Default)]
 struct PlannedPaths {
-    files: std::collections::HashSet<Vec<String>>,
-    folders: std::collections::HashSet<Vec<String>>,
+    /// Node 0 is the root folder; empty until the first plan.
+    nodes: Vec<PlannedNode>,
+}
+
+#[derive(Default)]
+struct PlannedNode {
+    file: bool,
+    folder: bool,
+    children: std::collections::HashMap<String, usize>,
 }
 
 impl PlannedPaths {
     fn conflicts(&self, comps: &[String]) -> bool {
-        self.files.contains(comps) || self.folders.contains(comps) || (1..comps.len()).any(|n| self.files.contains(&comps[..n]))
+        let mut at = 0;
+        for (i, c) in comps.iter().enumerate() {
+            let Some(&next) = self.nodes.get(at).and_then(|n| n.children.get(c)) else {
+                return false;
+            };
+            // A planned file at a strict prefix of `comps` would have to be a folder.
+            if i + 1 < comps.len() && self.nodes[next].file {
+                return true;
+            }
+            at = next;
+        }
+        self.nodes.get(at).is_some_and(|n| n.file || n.folder)
     }
 
     fn plan(&mut self, comps: &[String]) {
-        for n in 1..comps.len() {
-            self.folders.insert(comps[..n].to_vec());
+        if self.nodes.is_empty() {
+            self.nodes.push(PlannedNode::default());
         }
-        self.files.insert(comps.to_vec());
+        let mut at = 0;
+        for (i, c) in comps.iter().enumerate() {
+            at = self.child(at, c);
+            if i + 1 < comps.len() {
+                self.nodes[at].folder = true;
+            }
+        }
+        self.nodes[at].file = true;
+    }
+
+    fn child(&mut self, at: usize, name: &str) -> usize {
+        if let Some(&next) = self.nodes[at].children.get(name) {
+            return next;
+        }
+        let next = self.nodes.len();
+        self.nodes.push(PlannedNode::default());
+        self.nodes[at].children.insert(name.to_string(), next);
+        next
     }
 }
 
@@ -1784,6 +1823,20 @@ mod tests {
         let written = std::fs::read(out.join("ok.txt"));
         std::fs::remove_dir_all(&out).unwrap();
         assert_eq!(written.unwrap(), b"hello", "{r}");
+    }
+
+    #[test]
+    fn planned_paths_clash_only_where_a_file_and_a_folder_would_meet() {
+        let comps = |s: &str| safe_components(s).unwrap();
+        let mut planned = PlannedPaths::default();
+        assert!(!planned.conflicts(&comps("a/b")));
+        planned.plan(&comps("a/b/c.txt"));
+        assert!(planned.conflicts(&comps("a/b/c.txt")), "the same file twice");
+        assert!(planned.conflicts(&comps("a/b")), "a planned folder cannot be a file");
+        assert!(!planned.conflicts(&comps("a/b/d.txt")), "a sibling is fine");
+        planned.plan(&comps("x"));
+        assert!(planned.conflicts(&comps("x/y")), "a planned file cannot be a folder");
+        assert!(!planned.conflicts(&comps("xy")), "a name that only shares characters is fine");
     }
 
     #[test]

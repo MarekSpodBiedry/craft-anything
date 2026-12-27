@@ -274,3 +274,25 @@ fn js_app_map_keeps_complete_coverage_for_a_fully_read_asar() {
     assert_eq!(output["coverage"]["total"], 1);
     assert!(!output["limitations"].as_array().unwrap().iter().any(|limit| limit["code"] == "truncated"));
 }
+
+#[test]
+fn a_zip_member_with_thousands_of_path_components_does_not_stop_later_members() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("deep.zip");
+    // An empty member whose name has 4,000 components: it costs no budget, so it reaches planning.
+    let deep = vec!["d"; 4_000].join("/");
+    let members: &[(&str, &[u8])] = &[(deep.as_str(), b""), ("c.txt", b"ccccc")];
+    std::fs::write(&path, craft_anything_testkit::electron::zip_stored(members)).unwrap();
+    let engine = Engine::new(craft_anything_engine::testing::session());
+    let (output, folder) = extract_folder(&engine, json!({"path": path, "max_bytes": 10}));
+    assert_eq!(std::fs::read(folder.join("c.txt")).unwrap(), b"ccccc");
+    assert_eq!(output["result"]["files_written"], 1);
+    assert_eq!(output["result"]["bytes_written"], 5);
+    // The deep member is not written, and the report says why rather than dropping it silently.
+    let skipped = output["result"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["path"], deep.as_str());
+    assert!(!skipped[0]["reason"].as_str().unwrap().is_empty());
+    assert_eq!(output["coverage"]["status"], "partial");
+    std::fs::remove_dir_all(folder).unwrap();
+}
