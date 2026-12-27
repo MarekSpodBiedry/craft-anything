@@ -85,7 +85,7 @@ fn opencode_go_lists_models_at_the_documented_url() {
 pub(crate) struct Seen {
     path: String,
     headers: Vec<(String, String)>,
-    body: Value,
+    pub(crate) body: Value,
 }
 
 impl Seen {
@@ -594,10 +594,11 @@ fn an_api_transcript_is_resumed_only_in_its_mode() {
     let path = dir.path().join("transcript.json");
     let history = vec![crate::model::Msg::user_text("a Deep conversation")];
     crate::context::save(&path, &history, true).unwrap();
-    assert!(h.start_builder(&entry, false, Some(path.clone()), true, None, None).unwrap().resumed(), "Deep continues a Deep transcript");
-    assert!(!h.start_builder(&entry, false, Some(path.clone()), false, None, None).unwrap().resumed(), "Clean room starts fresh");
+    let kept = |deep| crate::agent::LoopConfig { transcript: Some(path.clone()), deep, ..Default::default() };
+    assert!(h.start_builder(&entry, kept(true)).unwrap().resumed(), "Deep continues a Deep transcript");
+    assert!(!h.start_builder(&entry, kept(false)).unwrap().resumed(), "Clean room starts fresh");
     crate::context::save(&path, &history, false).unwrap();
-    assert!(!h.start_builder(&entry, false, Some(path), true, None, None).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
+    assert!(!h.start_builder(&entry, kept(true)).unwrap().resumed(), "Deep doesn't continue a Clean room transcript");
 }
 
 /// Compare checks either position; enabled named and automatic chat choices still work.
@@ -911,7 +912,12 @@ fn a_switched_off_agent_is_found_again() {
     let (h, _d) = hub();
     add(&h, "Claude Code", BackendKind::AgentCli, "http://127.0.0.1:9", None);
     let saved = h.backends().into_iter().next().unwrap();
-    let found = |name: &str| Detected { suggestion: BackendConfig { name: name.into(), ..saved.clone() }, reason: "Found".into(), needs_key: false };
+    let found = |name: &str| Detected {
+        suggestion: BackendConfig { name: name.into(), ..saved.clone() },
+        reason: "Found".into(),
+        needs_key: false,
+        reason_parts: None,
+    };
     let offered =
         |h: &AiHub| leave_out_set_up(vec![found("Claude Code"), found("Codex")], &h.backends()).into_iter().map(|d| d.suggestion.name).collect::<Vec<_>>();
     assert_eq!(offered(&h), ["Codex"], "on: Claude Code is set up, so it isn't offered");
