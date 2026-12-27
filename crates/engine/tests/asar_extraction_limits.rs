@@ -1,5 +1,6 @@
 use craft_anything_engine::{CallOptions, Caller, Engine, ToolOutput};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 
 fn archive(files: Value) -> Vec<u8> {
     let json = serde_json::to_vec(&json!({ "files": files })).unwrap();
@@ -95,6 +96,82 @@ fn a_complete_asar_still_extracts_at_the_entry_limit() {
     assert_eq!(output["coverage"]["status"], "complete");
     assert_eq!(output["coverage"]["total"], 1);
     assert!(!output["limitations"].as_array().unwrap().iter().any(|limit| limit["code"] == "truncated"));
+}
+
+/// A bundle whose files all live in its `<name>.asar.unpacked` sidecar folder, each filled with its own byte.
+fn sidecar_bundle(directory: &Path, sidecars: &[(&str, usize)]) -> PathBuf {
+    let side = directory.join("bundle.asar.unpacked");
+    std::fs::create_dir_all(&side).unwrap();
+    let mut files = serde_json::Map::new();
+    for (index, (name, size)) in sidecars.iter().enumerate() {
+        files.insert((*name).to_string(), json!({ "size": size, "unpacked": true }));
+        std::fs::write(side.join(name), vec![b'a' + u8::try_from(index).unwrap(); *size]).unwrap();
+    }
+    let path = directory.join("bundle.asar");
+    std::fs::write(&path, archive(Value::Object(files))).unwrap();
+    path
+}
+
+fn extract_folder(engine: &Engine, params: Value) -> (Value, PathBuf) {
+    let output = evidence(engine.call("core_archive_extract", params, CallOptions::new(Caller::Mcp)).unwrap());
+    let folder = PathBuf::from(output["result"]["output_directory"].as_str().unwrap());
+    (output, folder)
+}
+
+const BUDGET: u64 = 1_000;
+
+#[test]
+fn asar_sidecars_just_under_the_byte_budget_are_all_extracted() {
+    let directory = tempfile::tempdir().unwrap();
+    // Together one byte under the budget.
+    let path = sidecar_bundle(directory.path(), &[("a.node", 600), ("b.node", 399)]);
+    let engine = Engine::new(craft_anything_engine::testing::session());
+    let (output, folder) = extract_folder(&engine, json!({"path": path, "max_bytes": BUDGET}));
+    assert_eq!(std::fs::read(folder.join("a.node")).unwrap(), vec![b'a'; 600]);
+    assert_eq!(std::fs::read(folder.join("b.node")).unwrap(), vec![b'b'; 399]);
+    assert_eq!(output["result"]["files_written"], 2);
+    assert_eq!(output["result"]["bytes_written"], 999);
+    assert!(output["result"]["skipped"].as_array().unwrap().is_empty());
+    assert_eq!(output["coverage"]["status"], "complete");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn asar_sidecars_just_over_the_byte_budget_are_refused_without_writing_past_it() {
+    let directory = tempfile::tempdir().unwrap();
+    // Together one byte over the budget.
+    let path = sidecar_bundle(directory.path(), &[("a.node", 600), ("b.node", 401)]);
+    let engine = Engine::new(craft_anything_engine::testing::session());
+    let (output, folder) = extract_folder(&engine, json!({"path": path, "max_bytes": BUDGET}));
+    assert_eq!(std::fs::read(folder.join("a.node")).unwrap(), vec![b'a'; 600]);
+    assert!(!folder.join("b.node").exists());
+    assert!(output["result"]["bytes_written"].as_u64().unwrap() <= BUDGET);
+    assert_eq!(output["result"]["files_written"], 1);
+    let skipped = output["result"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["path"], "b.node");
+    assert_eq!(skipped[0]["reason"], "file count or size limit reached");
+    assert_eq!(output["coverage"]["status"], "partial");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_refused_asar_sidecar_does_not_stop_later_smaller_sidecars_that_still_fit() {
+    let directory = tempfile::tempdir().unwrap();
+    // The middle sidecar is refused (600 + 401 is over the budget); the last one fits in what is left (600 + 399 is not).
+    let path = sidecar_bundle(directory.path(), &[("a-first.node", 600), ("b-refused.node", 401), ("c-small.node", 399)]);
+    let engine = Engine::new(craft_anything_engine::testing::session());
+    let (output, folder) = extract_folder(&engine, json!({"path": path, "max_bytes": BUDGET}));
+    assert_eq!(std::fs::read(folder.join("a-first.node")).unwrap(), vec![b'a'; 600]);
+    assert_eq!(std::fs::read(folder.join("c-small.node")).unwrap(), vec![b'c'; 399]);
+    assert!(!folder.join("b-refused.node").exists());
+    assert_eq!(output["result"]["files_written"], 2);
+    assert_eq!(output["result"]["bytes_written"], 999);
+    let skipped = output["result"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["path"], "b-refused.node");
+    assert_eq!(output["coverage"]["status"], "partial");
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]
