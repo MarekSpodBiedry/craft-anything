@@ -11,8 +11,8 @@ const MAX_BLOCKS: usize = 4_000_000;
 const MAX_VARS: usize = 4096;
 const MAX_TREE_ENTRIES: usize = 1_000_000;
 const MAX_TREE_NODES: usize = 1_000_000;
-/// Bytes of names and keys that `parse` may copy out of the file. Tree entries may all point at one
-/// large block, so the copies are charged against this budget instead of the entry count alone.
+/// Bytes of decoded names and keys that `parse` may keep. Tree entries may all point at one large
+/// block, so the kept text is charged against this budget instead of the entry count alone.
 const MAX_RETAINED_BYTES: usize = 64 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -306,6 +306,37 @@ fn charge(left: &mut usize, n: usize) -> bool {
     }
 }
 
+/// The length of the text `String::from_utf8_lossy` gives for `raw`: valid UTF-8 as it is, and the
+/// 3-byte replacement character for each invalid fragment, so it can be longer than `raw`. The bytes
+/// are walked without building a string, so the caller can charge the budget before any copy is made.
+fn decoded_len(mut raw: &[u8]) -> usize {
+    let mut len = 0;
+    loop {
+        match std::str::from_utf8(raw) {
+            Ok(text) => return len + text.len(),
+            Err(e) => {
+                // Each invalid sequence, or the incomplete one at the end, becomes one replacement character.
+                let valid = e.valid_up_to();
+                let invalid = e.error_len().unwrap_or(raw.len() - valid);
+                len += valid + '\u{FFFD}'.len_utf8();
+                raw = &raw[valid + invalid..];
+            }
+        }
+    }
+}
+
+/// The bytes of a name or key before its trailing NULs, which `parse` leaves out of the text it keeps.
+/// NUL never occurs inside a multi-byte sequence, so the text of this slice is the kept text.
+fn without_trailing_nuls(raw: &[u8]) -> &[u8] {
+    let end = raw.iter().rposition(|&b| b != 0).map_or(0, |p| p + 1);
+    &raw[..end]
+}
+
+/// The bytes a fixed-size name field keeps: everything before its first NUL.
+fn until_nul(raw: &[u8]) -> &[u8] {
+    &raw[..raw.iter().position(|&b| b == 0).unwrap_or(raw.len())]
+}
+
 /// Parse a compiled asset catalog.
 pub fn parse(data: &[u8]) -> Result<AssetCatalog, FormatError> {
     let bom = parse_bom(data)?;
@@ -366,11 +397,13 @@ pub fn parse(data: &[u8]) -> Result<AssetCatalog, FormatError> {
     let mut ident_to_facet: BTreeMap<u16, String> = BTreeMap::new();
     let mut bytes_left = MAX_RETAINED_BYTES;
     'facets: for (k, v) in bom.tree_entries(data, "FACETKEYS", &mut warnings, &mut tree_incomplete) {
-        if !charge(&mut bytes_left, k.len()) {
+        // Charged by the decoded length before the copy, so the copy never exceeds what the budget has left.
+        let kept = without_trailing_nuls(k);
+        if !charge(&mut bytes_left, decoded_len(kept)) {
             tree_problem(&mut warnings, &mut tree_incomplete, format_args!("FACETKEYS: stopped at the {MAX_RETAINED_BYTES} byte limit"));
             break;
         }
-        let name = String::from_utf8_lossy(k).trim_end_matches('\0').to_string();
+        let name = String::from_utf8_lossy(kept).into_owned();
         let r = Reader::new(v);
         let n = usize::from(r.u16_le(4).unwrap_or(0));
         let mut attributes = BTreeMap::new();
@@ -395,12 +428,13 @@ pub fn parse(data: &[u8]) -> Result<AssetCatalog, FormatError> {
     }
     let mut appearances = Vec::new();
     for (k, v) in bom.tree_entries(data, "APPEARANCEKEYS", &mut warnings, &mut tree_incomplete) {
-        if !charge(&mut bytes_left, k.len()) {
+        let kept = without_trailing_nuls(k);
+        if !charge(&mut bytes_left, decoded_len(kept)) {
             tree_problem(&mut warnings, &mut tree_incomplete, format_args!("APPEARANCEKEYS: stopped at the {MAX_RETAINED_BYTES} byte limit"));
             break;
         }
         let r = Reader::new(v);
-        appearances.push((String::from_utf8_lossy(k).trim_end_matches('\0').to_string(), r.u32_le(0).or_else(|| r.u16_le(0).map(u32::from)).unwrap_or(0)));
+        appearances.push((String::from_utf8_lossy(kept).into_owned(), r.u32_le(0).or_else(|| r.u16_le(0).map(u32::from)).unwrap_or(0)));
     }
     let ident_pos = key_ids.iter().position(|&i| i == 17);
     let mut renditions = Vec::new();
@@ -419,13 +453,15 @@ pub fn parse(data: &[u8]) -> Result<AssetCatalog, FormatError> {
             }
         }
         let facet = ident_pos.and_then(|p| kr.u16_le(p * 2)).and_then(|id| ident_to_facet.get(&id).cloned());
-        cost += facet.as_ref().map_or(0, String::len) + 128;
+        // The flat 128 covers the raw size of a CSI rendition's fixed name field; decoding can grow that name, so the growth is charged too.
+        let csi = v.get(..4) == Some(b"ISTC");
+        let name_growth = if csi { Reader::new(v).slice(40, 128).map_or(0, |field| decoded_len(until_nul(field)).saturating_sub(128)) } else { 0 };
+        cost += facet.as_ref().map_or(0, String::len) + 128 + name_growth;
         if !charge(&mut bytes_left, cost) {
             tree_problem(&mut warnings, &mut tree_incomplete, format_args!("RENDITIONS: stopped at the {MAX_RETAINED_BYTES} byte limit"));
             break;
         }
         let r = Reader::new(v);
-        let csi = v.get(..4) == Some(b"ISTC");
         let rd = if csi {
             Rendition {
                 key,
@@ -613,6 +649,50 @@ mod tests {
         assert!(c.facets.len() < usize::from(entries), "{}", c.facets.len());
         assert!(c.tree_incomplete);
         assert!(c.warnings.iter().any(|m| m.contains("byte limit")), "{:?}", c.warnings);
+    }
+
+    /// An APPEARANCEKEYS tree whose `entries` leaf entries all point at one key block.
+    fn appearance_catalog(key: &[u8], entries: u16) -> Vec<u8> {
+        let mut w = fx::BomWriter::new();
+        let value = w.block(vec![0u8; 4]);
+        let key = w.block(key.to_vec());
+        let mut leaf = Vec::new();
+        leaf.extend_from_slice(&1u16.to_be_bytes());
+        leaf.extend_from_slice(&entries.to_be_bytes());
+        leaf.extend_from_slice(&0u32.to_be_bytes());
+        leaf.extend_from_slice(&0u32.to_be_bytes());
+        for _ in 0..entries {
+            leaf.extend_from_slice(&value.to_be_bytes());
+            leaf.extend_from_slice(&key.to_be_bytes());
+        }
+        let leaf_id = w.block(leaf);
+        let mut t = b"tree".to_vec();
+        for x in [1u32, leaf_id, 4096, 0] {
+            t.extend_from_slice(&x.to_be_bytes());
+        }
+        t.push(0);
+        w.var("APPEARANCEKEYS", t);
+        w.finish()
+    }
+
+    /// Each 0xFF byte is invalid UTF-8, so the kept text holds a 3-byte replacement character for it:
+    /// a key 3 times its raw length. The budget must count the kept text, not the raw key.
+    #[test]
+    fn expanding_key_bytes_are_charged_as_decoded_text() {
+        let raw = vec![0xFF; 1 << 20];
+        let decoded = 3 * raw.len();
+        let fits = MAX_RETAINED_BYTES / decoded;
+        assert!(fits >= 1 && fits < 64, "test budget shape: {fits}");
+
+        let just_under = parse(&appearance_catalog(&raw, fits as u16)).unwrap();
+        assert!(!just_under.tree_incomplete, "{:?}", just_under.warnings);
+        assert_eq!(just_under.appearances.len(), fits);
+        assert!(just_under.appearances.iter().all(|(name, _)| name.chars().all(|c| c == '\u{FFFD}') && name.len() == decoded));
+
+        let over = parse(&appearance_catalog(&raw, fits as u16 + 1)).unwrap();
+        assert!(over.tree_incomplete, "one more decoded key must exceed the budget");
+        assert!(over.appearances.len() < fits + 1, "{}", over.appearances.len());
+        assert!(over.warnings.iter().any(|m| m.contains("byte limit")), "{:?}", over.warnings);
     }
 
     #[test]
