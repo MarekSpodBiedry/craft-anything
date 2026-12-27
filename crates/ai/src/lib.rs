@@ -1250,7 +1250,9 @@ impl AiHub {
             if b.config.kind == BackendKind::OpenaiCompatible {
                 // A local server holds no key; a hosted one is only ready once its key is somewhere.
                 if openai::is_opencode_go(base) || providers::of_base(base).is_some() {
-                    return self.keys.resolve_for(name, b.config.kind, Some(base)).is_some() || go_env_key(base).is_some() || providers::env_key(base).is_some();
+                    return self.keys.resolve_for(name, b.config.kind, Some(base)).is_some()
+                        || go_env_key(base).is_some()
+                        || providers::env_key(base).is_some();
                 }
                 return true;
             }
