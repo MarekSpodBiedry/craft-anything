@@ -631,6 +631,28 @@ pub(crate) fn safe_components(name: &str) -> Result<Vec<String>, &'static str> {
     Ok(out)
 }
 
+/// The files and folders a ZIP extraction has planned to write, by normalized path components.
+/// A name clashes when it is planned already, or when it would need a planned file as a folder
+/// (or a planned folder as a file).
+#[derive(Default)]
+struct PlannedPaths {
+    files: std::collections::HashSet<Vec<String>>,
+    folders: std::collections::HashSet<Vec<String>>,
+}
+
+impl PlannedPaths {
+    fn conflicts(&self, comps: &[String]) -> bool {
+        self.files.contains(comps) || self.folders.contains(comps) || (1..comps.len()).any(|n| self.files.contains(&comps[..n]))
+    }
+
+    fn plan(&mut self, comps: &[String]) {
+        for n in 1..comps.len() {
+            self.folders.insert(comps[..n].to_vec());
+        }
+        self.files.insert(comps.to_vec());
+    }
+}
+
 /// Write a file under `root`, never overwriting and never leaving `root`.
 pub(crate) fn write_new_file(root: &Path, rel: &[String], bytes: &[u8]) -> Result<PathBuf, String> {
     let mut path = root.to_path_buf();
@@ -1014,6 +1036,8 @@ fn core_archive_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
     let listing_truncated;
     // Bytes unpacked into memory so far: members that would push it past max_bytes are skipped before they are read.
     let mut collected = 0u64;
+    // ZIP names planned for writing, so a member that would need a file and a folder of the same name is refused before it is charged.
+    let mut planned = PlannedPaths::default();
     match kind {
         "asar" => {
             let a = asar::parse(&bytes, p.max_files.saturating_mul(2)).map_err(|e| ToolError::new(ErrorCode::GarbledOutput, e.to_string()))?;
@@ -1066,7 +1090,17 @@ fn core_archive_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                         {
                             contradictions.push(json!({"path": e.path, "reason": "ASAR integrity hash does not match"}));
                         }
-                        members.push((e.path.clone(), Member::Data(d)));
+                        // Packed bytes are already in memory, but they are charged here too, so the unpacked sidecars planned after them see the budget they will really have.
+                        match safe_components(&e.path) {
+                            Err(r) => members.push((e.path.clone(), Member::Skip(r.into()))),
+                            Ok(_) if collected.saturating_add(d.len() as u64) > p.max_bytes => {
+                                members.push((e.path.clone(), Member::Skip("file count or size limit reached".into())));
+                            }
+                            Ok(_) => {
+                                collected = collected.saturating_add(d.len() as u64);
+                                members.push((e.path.clone(), Member::Data(d)));
+                            }
+                        }
                     }
                     None => members.push((e.path.clone(), Member::Skip("data lies outside the archive".into()))),
                 }
@@ -1081,8 +1115,16 @@ fn core_archive_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                     continue;
                 }
                 // A name that could never be written is skipped before it is unpacked, so it doesn't use up the budget.
-                if let Err(r) = safe_components(&e.name) {
-                    members.push((e.name.clone(), Member::Skip(r.into())));
+                let comps = match safe_components(&e.name) {
+                    Ok(c) => c,
+                    Err(r) => {
+                        members.push((e.name.clone(), Member::Skip(r.into())));
+                        continue;
+                    }
+                };
+                // A name that would clash with a file or folder already planned is refused before it is unpacked or charged.
+                if planned.conflicts(&comps) {
+                    members.push((e.name.clone(), Member::Skip("conflicts with a file or folder of the same name".into())));
                     continue;
                 }
                 // Skipped without being unpacked or CRC-checked; the remaining budget also caps a member whose declared size is a lie.
@@ -1094,6 +1136,7 @@ fn core_archive_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                 match zip::read_entry(&bytes, e, room) {
                     Ok(d) => {
                         collected = collected.saturating_add(d.len() as u64);
+                        planned.plan(&comps);
                         members.push((e.name.clone(), Member::Owned(d)));
                     }
                     Err(err @ zip::ZipError::CrcMismatch { .. }) => {
@@ -1102,6 +1145,7 @@ fn core_archive_extract(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, 
                             match zip::read_entry_unverified(&bytes, e, room) {
                                 Ok(d) => {
                                     collected = collected.saturating_add(d.len() as u64);
+                                    planned.plan(&comps);
                                     Member::Owned(d)
                                 }
                                 Err(read_err) => Member::Skip(read_err.to_string()),

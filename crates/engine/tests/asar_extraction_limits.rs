@@ -3,6 +3,11 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 fn archive(files: Value) -> Vec<u8> {
+    archive_with_data(files, b"kept")
+}
+
+/// An ASAR whose packed data section is `data`.
+fn archive_with_data(files: Value, data: &[u8]) -> Vec<u8> {
     let json = serde_json::to_vec(&json!({ "files": files })).unwrap();
     let padding = (4 - json.len() % 4) % 4;
     let payload = json.len() + 4 + padding;
@@ -12,7 +17,7 @@ fn archive(files: Value) -> Vec<u8> {
     bytes.extend_from_slice(&u32::try_from(json.len()).unwrap().to_le_bytes());
     bytes.extend_from_slice(&json);
     bytes.extend(std::iter::repeat_n(0, padding));
-    bytes.extend_from_slice(b"kept");
+    bytes.extend_from_slice(data);
     bytes
 }
 
@@ -171,6 +176,53 @@ fn a_refused_asar_sidecar_does_not_stop_later_smaller_sidecars_that_still_fit() 
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0]["path"], "b-refused.node");
     assert_eq!(output["coverage"]["status"], "partial");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn asar_packed_bytes_count_against_the_budget_when_planning_sidecars() {
+    let directory = tempfile::tempdir().unwrap();
+    // The packed 5 bytes leave 5 of the 10-byte budget: the 6-byte sidecar is refused and the 5-byte one fits.
+    let bundle = directory.path().join("packed.asar");
+    let side = directory.path().join("packed.asar.unpacked");
+    std::fs::create_dir_all(&side).unwrap();
+    std::fs::write(side.join("b.txt"), b"bbbbbb").unwrap();
+    std::fs::write(side.join("c.txt"), b"ccccc").unwrap();
+    let files = json!({
+        "a.txt": { "size": 5, "offset": "0" },
+        "b.txt": { "size": 6, "unpacked": true },
+        "c.txt": { "size": 5, "unpacked": true }
+    });
+    std::fs::write(&bundle, archive_with_data(files, b"aaaaa")).unwrap();
+    let engine = Engine::new(craft_anything_engine::testing::session());
+    let (output, folder) = extract_folder(&engine, json!({"path": bundle, "max_bytes": 10}));
+    assert_eq!(std::fs::read(folder.join("a.txt")).unwrap(), b"aaaaa");
+    assert_eq!(std::fs::read(folder.join("c.txt")).unwrap(), b"ccccc");
+    assert!(!folder.join("b.txt").exists());
+    assert_eq!(output["result"]["files_written"], 2);
+    assert_eq!(output["result"]["bytes_written"], 10);
+    let skipped = output["result"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["path"], "b.txt");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn zip_file_and_folder_of_the_same_name_do_not_use_budget_on_the_refused_member() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("conflict.zip");
+    // "a/b.txt" cannot be written once "a" is a file, so it must not use up the 10-byte budget that "c.txt" needs.
+    let members: &[(&str, &[u8])] = &[("a", b"aaaaa"), ("a/b.txt", b"bbbbb"), ("c.txt", b"ccccc")];
+    std::fs::write(&path, craft_anything_testkit::electron::zip_stored(members)).unwrap();
+    let engine = Engine::new(craft_anything_engine::testing::session());
+    let (output, folder) = extract_folder(&engine, json!({"path": path, "max_bytes": 10}));
+    assert_eq!(std::fs::read(folder.join("a")).unwrap(), b"aaaaa");
+    assert_eq!(std::fs::read(folder.join("c.txt")).unwrap(), b"ccccc");
+    assert_eq!(output["result"]["files_written"], 2);
+    assert_eq!(output["result"]["bytes_written"], 10);
+    let skipped = output["result"]["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["path"], "a/b.txt");
     std::fs::remove_dir_all(folder).unwrap();
 }
 
