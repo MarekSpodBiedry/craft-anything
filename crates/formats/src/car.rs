@@ -14,6 +14,10 @@ const MAX_TREE_NODES: usize = 1_000_000;
 /// Bytes of decoded names and keys that `parse` may keep. Tree entries may all point at one large
 /// block, so the kept text is charged against this budget instead of the entry count alone.
 const MAX_RETAINED_BYTES: usize = 64 << 20;
+/// Raw key bytes that `parse` may scan for trailing NULs. Trimming walks the whole raw key, and many
+/// entries may share one large NUL-padded block, while the retained budget counts only the kept text.
+/// A scan reads far less work per byte than a copy, so this is a multiple of the retained budget.
+const MAX_KEY_SCAN_BYTES: usize = 4 * MAX_RETAINED_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Bom {
@@ -396,7 +400,13 @@ pub fn parse(data: &[u8]) -> Result<AssetCatalog, FormatError> {
     let mut facets = Vec::new();
     let mut ident_to_facet: BTreeMap<u16, String> = BTreeMap::new();
     let mut bytes_left = MAX_RETAINED_BYTES;
+    let mut scan_left = MAX_KEY_SCAN_BYTES;
     'facets: for (k, v) in bom.tree_entries(data, "FACETKEYS", &mut warnings, &mut tree_incomplete) {
+        // The raw key is scanned before it is trimmed, so its full length is charged to the scan budget first.
+        if !charge(&mut scan_left, k.len()) {
+            tree_problem(&mut warnings, &mut tree_incomplete, format_args!("FACETKEYS: stopped at the {MAX_KEY_SCAN_BYTES} byte key scan limit"));
+            break;
+        }
         // Charged by the decoded length before the copy, so the copy never exceeds what the budget has left.
         let kept = without_trailing_nuls(k);
         if !charge(&mut bytes_left, decoded_len(kept)) {
@@ -428,6 +438,10 @@ pub fn parse(data: &[u8]) -> Result<AssetCatalog, FormatError> {
     }
     let mut appearances = Vec::new();
     for (k, v) in bom.tree_entries(data, "APPEARANCEKEYS", &mut warnings, &mut tree_incomplete) {
+        if !charge(&mut scan_left, k.len()) {
+            tree_problem(&mut warnings, &mut tree_incomplete, format_args!("APPEARANCEKEYS: stopped at the {MAX_KEY_SCAN_BYTES} byte key scan limit"));
+            break;
+        }
         let kept = without_trailing_nuls(k);
         if !charge(&mut bytes_left, decoded_len(kept)) {
             tree_problem(&mut warnings, &mut tree_incomplete, format_args!("APPEARANCEKEYS: stopped at the {MAX_RETAINED_BYTES} byte limit"));
@@ -682,7 +696,7 @@ mod tests {
         let raw = vec![0xFF; 1 << 20];
         let decoded = 3 * raw.len();
         let fits = MAX_RETAINED_BYTES / decoded;
-        assert!(fits >= 1 && fits < 64, "test budget shape: {fits}");
+        assert!((1..64).contains(&fits), "test budget shape: {fits}");
 
         let just_under = parse(&appearance_catalog(&raw, fits as u16)).unwrap();
         assert!(!just_under.tree_incomplete, "{:?}", just_under.warnings);
@@ -693,6 +707,22 @@ mod tests {
         assert!(over.tree_incomplete, "one more decoded key must exceed the budget");
         assert!(over.appearances.len() < fits + 1, "{}", over.appearances.len());
         assert!(over.warnings.iter().any(|m| m.contains("byte limit")), "{:?}", over.warnings);
+    }
+
+    /// NUL-padded keys decode to nothing, so the retained budget never sees them, yet each entry
+    /// still scans its whole raw block. Many entries sharing one large block must hit the scan budget.
+    #[test]
+    fn shared_nul_padded_key_block_is_charged_against_the_scan_budget() {
+        let raw = vec![0u8; 1 << 20];
+        let modest = parse(&appearance_catalog(&raw, 4)).unwrap();
+        assert!(!modest.tree_incomplete, "{:?}", modest.warnings);
+        assert_eq!(modest.appearances.len(), 4);
+
+        let entries = 300u16;
+        let flooded = parse(&appearance_catalog(&raw, entries)).unwrap();
+        assert!(flooded.tree_incomplete);
+        assert!(flooded.appearances.len() < usize::from(entries), "{}", flooded.appearances.len());
+        assert!(flooded.warnings.iter().any(|m| m.contains("scan limit")), "{:?}", flooded.warnings);
     }
 
     #[test]
