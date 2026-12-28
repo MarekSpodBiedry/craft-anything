@@ -1086,6 +1086,12 @@ const LIMIT_REASON: &str = "file count or size limit reached";
 /// character takes at least as many UTF-8 bytes as UTF-16 units, so this never admits a name NTFS refuses.
 const MAX_NAME_PART_BYTES: usize = 255;
 
+/// The most path components one member's name may have. Real archive members nest far shallower than
+/// this, and a name with thousands of components is not a plausible file. Whether such a member can be
+/// written must not depend on the destination OS's path-length rules (a Windows host with long paths
+/// accepts what a Linux host's PATH_MAX refuses), so the same limit applies everywhere.
+const MAX_MEMBER_COMPONENTS: usize = 128;
+
 /// What the write loop does with one collected member.
 enum Member<'a> {
     /// Bytes already in memory, inside the archive.
@@ -1110,6 +1116,9 @@ struct Collected<'a> {
 /// destination folder can't hold.
 fn member_components(name: &str) -> Result<Vec<String>, String> {
     let comps = safe_components(name).map_err(str::to_string)?;
+    if comps.len() > MAX_MEMBER_COMPONENTS {
+        return Err(format!("a name has more than {MAX_MEMBER_COMPONENTS} path components, the most a member may have"));
+    }
     if comps.iter().any(|c| c.len() > MAX_NAME_PART_BYTES) {
         return Err(format!("a name part is longer than {MAX_NAME_PART_BYTES} bytes, the most a folder accepts"));
     }
@@ -2016,6 +2025,27 @@ mod tests {
         // 127 two-byte characters are 254 bytes; one more makes 256.
         assert!(member_components(&"é".repeat(127)).is_ok());
         assert!(member_components(&"é".repeat(128)).is_err());
+    }
+
+    #[test]
+    fn a_name_with_128_components_is_the_most_a_member_accepts() {
+        let deep = |n: usize| vec!["d"; n].join("/");
+        assert!(member_components(&deep(MAX_MEMBER_COMPONENTS)).is_ok());
+        let refused = member_components(&deep(MAX_MEMBER_COMPONENTS + 1)).unwrap_err();
+        assert!(refused.contains("path components"), "{refused}");
+    }
+
+    #[test]
+    fn a_deep_name_does_not_charge_the_budget_ahead_of_a_later_member() {
+        let deep = vec!["d"; MAX_MEMBER_COMPONENTS + 1].join("/");
+        let zip = fx::zip_stored(&[(deep.as_str(), b"aaaaa"), ("z.txt", b"ccccc")]);
+        let c = collect_zip_or_asar("zip", &zip, 5, DestinationRules::default());
+        assert_eq!(written_names(&c), ["z.txt"]);
+        assert!(skip_reason(&c, &deep).is_some_and(|r| r.contains("path components")));
+        let asar = fx::asar(&[(deep.as_str(), b"aaaaa"), ("z.txt", b"ccccc")]);
+        let c = collect_zip_or_asar("asar", &asar, 5, DestinationRules::default());
+        assert_eq!(written_names(&c), ["z.txt"]);
+        assert!(skip_reason(&c, &deep).is_some_and(|r| r.contains("path components")));
     }
 
     #[test]
