@@ -1,3 +1,4 @@
+use craft_anything_engine::evidence::ErrorCode;
 use craft_anything_engine::{CallOptions, Caller, Engine, ToolOutput};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -295,4 +296,61 @@ fn a_zip_member_with_thousands_of_path_components_does_not_stop_later_members() 
     assert!(!skipped[0]["reason"].as_str().unwrap().is_empty());
     assert_eq!(output["coverage"]["status"], "partial");
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Flip the first byte of `data` in an archive, so its stored CRC no longer matches.
+fn break_member(bytes: &mut [u8], data: &[u8]) {
+    let pos = bytes.windows(data.len()).position(|w| w == data).unwrap();
+    bytes[pos] = b'j';
+}
+
+#[test]
+fn a_broken_crc_member_refused_by_name_still_fails_the_extraction() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("clash.zip");
+    // "a/b.txt" can't be written once "a" is a file, but it is within the budget, so its broken CRC must still refuse.
+    let mut bytes = craft_anything_testkit::electron::zip_stored(&[("a", b"aaaaa"), ("a/b.txt", b"bbbbb")]);
+    break_member(&mut bytes, b"bbbbb");
+    std::fs::write(&path, bytes).unwrap();
+    let engine = Engine::new(craft_anything_engine::testing::session());
+    let Err(err) = engine.call("core_archive_extract", json!({"path": path, "max_bytes": 100}), CallOptions::new(Caller::Mcp)) else {
+        panic!("a broken CRC inside the budget must refuse the extraction");
+    };
+    assert_eq!(err.code, ErrorCode::FileHashMismatch);
+}
+
+#[test]
+fn an_overlong_name_with_a_broken_crc_still_fails_the_extraction() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("long.zip");
+    let long = format!("{}.txt", "x".repeat(255));
+    let mut bytes = craft_anything_testkit::electron::zip_stored(&[(long.as_str(), b"bbbbb"), ("z.txt", b"ccccc")]);
+    break_member(&mut bytes, b"bbbbb");
+    std::fs::write(&path, bytes).unwrap();
+    let engine = Engine::new(craft_anything_engine::testing::session());
+    let Err(err) = engine.call("core_archive_extract", json!({"path": path, "max_bytes": 100}), CallOptions::new(Caller::Mcp)) else {
+        panic!("a broken CRC inside the budget must refuse the extraction");
+    };
+    assert_eq!(err.code, ErrorCode::FileHashMismatch);
+}
+
+#[test]
+fn an_overlong_name_does_not_use_up_max_bytes_in_a_zip_or_an_asar() {
+    let directory = tempfile::tempdir().unwrap();
+    let long = format!("{}.txt", "x".repeat(255));
+    let engine = Engine::new(craft_anything_engine::testing::session());
+    let zip = directory.path().join("long.zip");
+    std::fs::write(&zip, craft_anything_testkit::electron::zip_stored(&[(long.as_str(), b"aaaaa"), ("z.txt", b"ccccc")])).unwrap();
+    let asar = directory.path().join("long.asar");
+    std::fs::write(&asar, craft_anything_testkit::electron::asar(&[(long.as_str(), b"aaaaa"), ("z.txt", b"ccccc")])).unwrap();
+    for path in [zip, asar] {
+        let (output, folder) = extract_folder(&engine, json!({"path": path, "max_bytes": 5}));
+        assert_eq!(std::fs::read(folder.join("z.txt")).unwrap(), b"ccccc", "{output}");
+        assert_eq!(output["result"]["files_written"], 1);
+        assert_eq!(output["result"]["bytes_written"], 5);
+        let skipped = output["result"]["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0]["path"], long.as_str());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }
