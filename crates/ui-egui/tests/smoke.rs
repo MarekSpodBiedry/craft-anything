@@ -189,6 +189,7 @@ fn found(name: &str, kind: BackendKind, needs_key: bool) -> craft_anything_ai::D
         suggestion: BackendConfig { name: name.into(), kind, model: "fixture".into(), base_url: None, ssh_host: None, enabled: true },
         reason: "Controlled discovery result".into(),
         needs_key,
+        reason_parts: None,
     }
 }
 
@@ -586,6 +587,7 @@ fn a_ghidra_without_its_decompiler_is_not_called_ready_until_it_is_built() {
     let (system, exe) = match std::env::consts::OS {
         "macos" => ("mac_arm_64", "decompile"),
         "windows" => ("win_x86_64", "decompile.exe"),
+        "freebsd" => ("freebsd_x86_64", "decompile"),
         _ if cfg!(target_arch = "aarch64") => ("linux_arm_64", "decompile"),
         _ => ("linux_x86_64", "decompile"),
     };
@@ -4984,6 +4986,7 @@ fn a_tall_start_dialog_scrolls_at_1366_by_768() {
                     },
                     reason: String::new(),
                     needs_key: false,
+                    reason_parts: None,
                 })
                 .collect(),
         );
@@ -5073,6 +5076,7 @@ fn only_the_claude_desktop_app_is_named_when_nothing_can_build() {
         },
         reason: "From ~/.ssh/config".into(),
         needs_key: false,
+        reason_parts: None,
     };
     h.state_mut().detected = Some(vec![remote("Claude Code on box")]);
     h.run_steps(2);
@@ -5150,6 +5154,7 @@ fn a_search_that_was_left_out_is_named_beside_the_list() {
         },
         reason: "Fixture".into(),
         needs_key: false,
+        reason_parts: None,
     };
     h.state_mut().detected = Some(vec![provider]);
     assert!(names_the_agent_only(show(&mut h, None, &[&agent])));
@@ -5189,6 +5194,7 @@ fn settings_say_why_no_model_server_is_listed() {
         suggestion: BackendConfig { name: "Fixture".into(), kind, model: "m".into(), base_url: base_url.map(Into::into), ssh_host: None, enabled: true },
         reason: "Fixture".into(),
         needs_key: true,
+        reason_parts: None,
     };
     h.state_mut().detected = Some(vec![found(BackendKind::Gemini, None)]);
     h.state_mut().detect_hints = vec![DetectHint::LmStudioServerOff];
@@ -5228,6 +5234,7 @@ fn ai_discovery_controls_have_even_spacing() {
                             },
                             reason: "Controlled discovery result".into(),
                             needs_key: false,
+                            reason_parts: None,
                         })
                     })
                     .collect(),
@@ -5285,6 +5292,7 @@ fn a_found_ais_long_reason_wraps_beside_its_add_button() {
         },
         reason: reason.into(),
         needs_key: false,
+        reason_parts: None,
     };
     let mut h = harness_sized(egui::vec2(900.0, 1000.0), move || {
         let mut a = demo::app(demo::engine(Mode::Experienced, true));
@@ -6114,6 +6122,7 @@ fn a_key_card_picks_a_model() {
         },
         reason: "Paste your key".into(),
         needs_key: true,
+        reason_parts: None,
     };
     let mut h = harness(move || {
         let mut a = demo::app(demo::engine(Mode::Experienced, true));
