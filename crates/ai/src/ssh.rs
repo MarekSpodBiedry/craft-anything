@@ -308,7 +308,7 @@ mod tests {
     /// reason gives no hosts too, but says so in the log.
     #[test]
     fn missing_config_is_silent_and_other_failures_are_logged() {
-        use crate::rebuild::tests::{LOG, LOG_TESTS};
+        use crate::rebuild::{LOG, LOG_TESTS};
         let _one_at_a_time = LOG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let _ = log::set_logger(&LOG);
         log::set_max_level(log::LevelFilter::Trace);
