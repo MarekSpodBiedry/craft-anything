@@ -1103,6 +1103,9 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     let st = native(ctx)?;
     std::fs::create_dir_all(&folder).map_err(|e| ToolError::io(folder.display(), e))?;
     save_export_state(&folder, &state)?;
+    if p.retry_fallbacks {
+        super::deep::forget_failed_start(ctx);
+    }
 
     let t = ctx.session.active()?;
     let user = user_names(t);
@@ -1122,7 +1125,13 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     let mut listed = Vec::new();
     let mut stopped = "finished";
     let mut next_function = None;
-    for (i, f) in st.prog.functions.values().enumerate() {
+    let mut functions: Vec<_> = st.prog.functions.values().collect();
+    // Retries go last (the sort is stable), so a function Deep still can't do doesn't use up a
+    // bounded run before the ones never written.
+    if p.retry_fallbacks {
+        functions.sort_by_key(|f| state.functions.get(&format!("{:#x}", f.entry)).is_some_and(|done| done.source.engine == "builtin"));
+    }
+    for (i, f) in functions.into_iter().enumerate() {
         if let Err(e) = ctx.cancel.check() {
             // What's written stays usable: the next run carries on from here.
             save_export_state(&folder, &state)?;
@@ -1143,6 +1152,12 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
             }
         }
         let replaces_missing = previous.is_some() && !retries_fallback;
+        // A redone function keeps its file, so a rename leaves no stale copy. The state file comes
+        // from disk, so only a plain file name of this function's own is reused.
+        let own = format!("{:016x}", f.entry);
+        let kept_file = previous
+            .filter(|done| retries_fallback && done.file.starts_with(&own) && Path::new(&done.file).file_name() == Some(std::ffi::OsStr::new(&done.file)))
+            .map(|done| done.file.clone());
         // Keep checking the remaining records after a writing budget is spent. A record whose
         // file went missing is not finished, even when this call has no time to replace it.
         if next_function.is_some() {
@@ -1222,7 +1237,7 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
             }
             code.limitations.insert(0, Limitation::new("deep_engine_unavailable", why));
         }
-        let file = export_file_name(f.entry, &code.name);
+        let file = kept_file.unwrap_or_else(|| export_file_name(f.entry, &code.name));
         let engine_name = if code.source.engine == "builtin" { "the built-in decompiler" } else { &code.source.engine };
         let mut text = format!(
             "// {} requested at {key}, from {}. Approximate pseudo-C from {}.\n// Source function at {}{}.\n",
