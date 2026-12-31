@@ -17,7 +17,7 @@ const WORKED: &str = concat!(
 
 /// A stand-in Claude Code: every run appends its prompt (stdin) to `prompts` and a line to
 /// `attempts`, then runs `body`, a shell fragment in which `$n` is this run's number from 1.
-fn stand_in(ws: &Workspace, body: &str) -> crate::cli_agents::CliConversation {
+pub(super) fn stand_in(ws: &Workspace, body: &str) -> crate::cli_agents::CliConversation {
     let program = ws.root.join("agent-stand-in.sh");
     let script =
         format!("#!/bin/sh\ncat >> prompts\nprintf '\\n===\\n' >> prompts\nprintf 'attempt\\n' >> attempts\nn=$(wc -l < attempts | tr -d ' ')\n{body}\n");
@@ -40,11 +40,11 @@ fn stand_in(ws: &Workspace, body: &str) -> crate::cli_agents::CliConversation {
 }
 
 /// Print `line` (one JSON line each) from the script.
-fn say(lines: &str) -> String {
+pub(super) fn say(lines: &str) -> String {
     lines.lines().map(|l| format!("printf '%s\\n' '{l}'\n")).collect()
 }
 
-fn project() -> (tempfile::TempDir, Workspace) {
+pub(super) fn project() -> (tempfile::TempDir, Workspace) {
     let dir = tempfile::tempdir().unwrap();
     let ws = Workspace::create(dir.path(), "x", "Build a thing", TargetRef::None).unwrap();
     std::fs::create_dir_all(ws.app_dir()).unwrap();
@@ -128,7 +128,6 @@ fn a_turn_that_did_something_or_reports_no_count_is_never_sent_again() {
         ("a file changed in app/", format!("printf 'body{{}}' > app/style.css\n{}", say(EMPTY))),
         ("no count, but a file changed", format!("printf 'body{{}}' > app/style.css\n{}", say(no_count))),
         ("no count and nothing else", say(no_count)),
-        ("no output at all", String::new()),
     ];
     for (what, body) in cases {
         let (_dir, mut ws) = project();
@@ -138,6 +137,20 @@ fn a_turn_that_did_something_or_reports_no_count_is_never_sent_again() {
         assert_eq!(attempts(&ws), 1, "{what}: sent again");
         assert_eq!(said_again(&events), 0, "{what}");
     }
+}
+
+/// No output at all, with a clean exit, is not an empty turn to send again: the stream ended
+/// before its terminal result, so the turn fails as unfinished and is not resent.
+#[test]
+fn a_turn_with_no_output_at_all_fails_as_unfinished_and_is_not_sent_again() {
+    let (_dir, mut ws) = project();
+    let mut cli = stand_in(&ws, "");
+    let (result, events) = builder_turn(&mut ws, &mut cli);
+    let e = result.expect_err("no output at all");
+    assert!(e.message.contains("without finishing the turn"), "{e:?}");
+    assert_eq!(attempts(&ws), 1, "sent again");
+    assert_eq!(said_again(&events), 0);
+    assert!(!cli.last_turn_empty(), "an unfinished turn isn't an empty one");
 }
 
 /// A turn that failed for a reason sending it again can't fix (sign-in, a plan limit, a saved
