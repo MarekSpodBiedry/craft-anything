@@ -2052,7 +2052,9 @@ fn publishes_with(program: &str, rest: &[&str]) -> bool {
             let mut j = 0;
             while let Some(o) = rest.get(j).filter(|o| o.starts_with('-')) {
                 // `-c alias.p=push` (or `--config-env=alias.p=VAR`) makes `p` run a push, so an alias defined here counts as publishing.
-                if o.starts_with("--config-env=alias.") || (matches!(*o, "-c" | "--config-env") && rest.get(j + 1).is_some_and(|v| v.starts_with("alias."))) {
+                // The shell joins `al'ias'.p` into one name, so quotes and backslashes don't count.
+                let alias = |v: &str| without(v, &['\'', '"', '\\']).starts_with("alias.");
+                if o.strip_prefix("--config-env=").is_some_and(alias) || (matches!(*o, "-c" | "--config-env") && rest.get(j + 1).is_some_and(|v| alias(v))) {
                     return true;
                 }
                 j += if matches!(*o, "-C" | "-c" | "--config-env" | "--git-dir" | "--work-tree" | "--namespace" | "--attr-source") { 2 } else { 1 };
@@ -4379,6 +4381,9 @@ mod tests {
             "git -C app push",
             "git -c core.hooksPath=x push --tags",
             "git -c alias.p=push p",
+            "git -c al'ias'.p=push p",
+            r#"git --config-env al""ias.p=PUSH_ALIAS p"#,
+            r"git --config-env=al\ias.p=PUSH_ALIAS p",
             "git -c user.name=x -c alias.p=push p origin",
             "git --config-env=alias.p=PUSH_ALIAS p",
             "git --config-env alias.p=PUSH_ALIAS p origin HEAD",
