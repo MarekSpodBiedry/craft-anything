@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Largest program read whole (2 GiB).
 const MAX_PROGRAM: u64 = 2 << 30;
@@ -1126,10 +1126,14 @@ fn native_source_folder_write(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     let mut stopped = "finished";
     let mut next_function = None;
     let mut functions: Vec<_> = st.prog.functions.values().collect();
-    // Retries go last (the sort is stable), so a function Deep still can't do doesn't use up a
-    // bounded run before the ones never written.
+    // Retries go after the functions never written, the longest-untouched file first. A retry
+    // writes its file again, so one Deep still can't do moves behind the others and bounded runs
+    // get to them all.
     if p.retry_fallbacks {
-        functions.sort_by_key(|f| state.functions.get(&format!("{:#x}", f.entry)).is_some_and(|done| done.source.engine == "builtin"));
+        functions.sort_by_cached_key(|f| -> Option<SystemTime> {
+            let done = state.functions.get(&format!("{:#x}", f.entry)).filter(|done| done.source.engine == "builtin")?;
+            std::fs::metadata(folder.join(&done.file)).and_then(|m| m.modified()).ok()
+        });
     }
     for (i, f) in functions.into_iter().enumerate() {
         if let Err(e) = ctx.cancel.check() {

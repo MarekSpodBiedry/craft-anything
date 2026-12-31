@@ -1221,6 +1221,29 @@ mod tests {
     }
 
     #[test]
+    fn source_folder_bounded_retries_reach_every_built_in_function() {
+        let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
+        let e = engine_with("prog", &elf);
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("out");
+        with_deep(&e, ExportProvider::new(ExportReply::NoFunction));
+        call(&e, "native_source_folder_write", json!({"folder": folder}));
+        // Date every file well back, so a rewritten one is easy to tell apart.
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let files: Vec<_> = export_state(&folder)["functions"].as_object().unwrap().values().map(|f| folder.join(f["file"].as_str().unwrap())).collect();
+        for file in &files {
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(old).unwrap();
+        }
+
+        // Deep still can't do any of them, so each bounded run has to move on to another one.
+        let params = json!({"folder": folder, "max_functions": 1, "retry_fallbacks": true});
+        call(&e, "native_source_folder_write", params.clone());
+        call(&e, "native_source_folder_write", params);
+        let rewritten = files.iter().filter(|f| std::fs::metadata(f).unwrap().modified().unwrap() != old).count();
+        assert_eq!(rewritten, 2);
+    }
+
+    #[test]
     fn source_folder_rechecks_the_deadline_after_a_failed_bridge_restarts() {
         let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
         for failure in [ExportReply::Disconnected, ExportReply::InvalidProtocol] {
