@@ -308,21 +308,21 @@ mod tests {
     /// reason gives no hosts too, but says so in the log.
     #[test]
     fn missing_config_is_silent_and_other_failures_are_logged() {
-        use crate::rebuild::{LOG, LOG_TESTS};
+        use crate::rebuild::{LOG, LOG_TESTS, THIS_THREAD_LOG};
         let _one_at_a_time = LOG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let _ = log::set_logger(&LOG);
         log::set_max_level(log::LevelFilter::Trace);
         let dir = tempfile::tempdir().unwrap();
 
-        LOG.0.lock().unwrap().clear();
+        THIS_THREAD_LOG.with_borrow_mut(Vec::clear);
         assert!(hosts_from_file(&dir.path().join("config"), dir.path(), 0, parse_hosts).is_empty());
-        let logged = LOG.0.lock().unwrap().join("\n");
+        let logged = THIS_THREAD_LOG.with_borrow(|lines| lines.join("\n"));
         assert!(!logged.contains("SSH config"), "a missing config is silent: {logged}");
 
         // A folder where a file is expected: no hosts, and the failed read is logged.
-        LOG.0.lock().unwrap().clear();
+        THIS_THREAD_LOG.with_borrow_mut(Vec::clear);
         assert!(hosts_from_file(dir.path(), dir.path(), 0, parse_hosts).is_empty());
-        let logged = LOG.0.lock().unwrap().join("\n");
+        let logged = THIS_THREAD_LOG.with_borrow(|lines| lines.join("\n"));
         assert!(logged.contains("Reading an SSH config file failed"), "the failed read is logged: {logged}");
 
         // A file where a folder is expected fails the size check with "not a directory" on Unix
@@ -331,9 +331,9 @@ mod tests {
         {
             let file = dir.path().join("file");
             std::fs::write(&file, b"Host a\n").unwrap();
-            LOG.0.lock().unwrap().clear();
+            THIS_THREAD_LOG.with_borrow_mut(Vec::clear);
             assert!(hosts_from_file(&file.join("config"), dir.path(), 0, parse_hosts).is_empty());
-            let logged = LOG.0.lock().unwrap().join("\n");
+            let logged = THIS_THREAD_LOG.with_borrow(|lines| lines.join("\n"));
             assert!(logged.contains("Reading an SSH config file's size failed"), "the failed size check is logged: {logged}");
         }
     }

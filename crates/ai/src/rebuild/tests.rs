@@ -6763,7 +6763,7 @@ pub(crate) static LOG: CapturedLog = CapturedLog(Mutex::new(Vec::new()));
 pub(crate) static LOG_TESTS: Mutex<()> = Mutex::new(());
 // The same lines kept per thread, for a test that expects silence: tests without the lock log too.
 thread_local! {
-    static THIS_THREAD_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static THIS_THREAD_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A filesystem failure is logged with a fixed description and the error kind only: neither the
