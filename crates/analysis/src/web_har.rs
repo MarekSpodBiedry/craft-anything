@@ -2,8 +2,8 @@
 //! grouped by path template, with privacy built in.
 //!
 //! What is never kept: cookie values, `Authorization`/`Proxy-Authorization`/API-key style header
-//! values, `Bearer`/`Basic` or token-shaped header values under any header name, URL user-info,
-//! credential-looking query values, and any body value – JSON bodies are reduced to their outline
+//! values, `Bearer`/`Basic`, token-shaped or `token=…`-style header values under any header name,
+//! URL user-info, credential-looking query values, and any body value – JSON bodies are reduced to their outline
 //! (keys and types). Secrets the caller names are redacted wherever
 //! they appear in kept text, in raw, percent-encoded and JSON-escaped spellings; a sensitive value
 //! used as a JSON property name drops that property.
@@ -580,18 +580,29 @@ fn body_outline(
     json!({"kind": if mime_l.is_empty() { "unknown".to_string() } else { red.text(&format!("{pointer}/mime"), &mime_l) }, "bytes": bytes})
 }
 
-/// A header value that is a credential by its form, whatever the header is called: a `Bearer`/`Basic` scheme or a known token shape.
-fn holds_credential(v: &str) -> bool {
-    let v = v.trim();
-    let scheme = v.split_once(char::is_whitespace).map(|(s, rest)| (s.to_ascii_lowercase(), rest.trim()));
-    // A `=` can stand between a name and the token, or be padding inside it: the whole word, what follows its first `=` and each piece count.
-    let secret = |word: &str| {
-        crate::standin::looks_secret(word)
-            || word.split_once('=').is_some_and(|(_, value)| crate::standin::looks_secret(value))
-            || word.split('=').any(crate::standin::looks_secret)
+/// A header value that is a credential by its form, whatever the header is called: a `Bearer`/`Basic` scheme, a known token shape
+/// or a named credential such as `token=…`. In a URL header the named ones are left to [`safe_url`], which keeps the rest of the URL.
+fn holds_credential(v: &str, url: bool) -> bool {
+    use crate::standin::{is_scheme_credential, is_secret_json_key, is_token_char, looks_secret};
+    // A scheme that opens the value or a list item takes whatever follows it.
+    let opens_item = v.split([',', ';']).any(|item| {
+        let scheme = item.trim().split_once(char::is_whitespace);
+        scheme.is_some_and(|(s, rest)| (s.eq_ignore_ascii_case("bearer") || s.eq_ignore_ascii_case("basic")) && !rest.trim().is_empty())
+    });
+    // Further in, the stand-in's rule tells a credential from an ordinary word.
+    let words: Vec<&str> = v.split(|c: char| !is_token_char(c)).filter(|w| !w.is_empty()).collect();
+    let further_in = words.iter().zip(words.iter().skip(1)).any(|(s, t)| {
+        (s.eq_ignore_ascii_case("bearer") && is_scheme_credential(t, false)) || (s.eq_ignore_ascii_case("basic") && is_scheme_credential(t, true))
+    });
+    // A `=` can stand between a name and the token, or be padding inside it.
+    let secret = |part: &str| {
+        looks_secret(part)
+            || part.split_once('=').is_some_and(|(name, value)| {
+                looks_secret(value) || (!url && !value.is_empty() && (is_secret_json_key(name) || is_credential_param(name)))
+            })
     };
-    matches!(scheme, Some((s, rest)) if (s == "bearer" || s == "basic") && !rest.is_empty())
-        || v.split(|c: char| !crate::standin::is_token_char(c) || c == '/').any(secret)
+    // The whole word goes first, since a token can hold a `/`; then each path piece.
+    opens_item || further_in || words.iter().any(|word| secret(word) || word.split('/').any(|piece| secret(piece) || piece.split('=').any(looks_secret)))
 }
 
 fn headers_view(h: &[(String, String)], pointer: &str, red: &mut Redactor) -> Vec<Value> {
@@ -605,10 +616,11 @@ fn headers_view(h: &[(String, String)], pointer: &str, red: &mut Redactor) -> Ve
             }
             let l = n.to_ascii_lowercase();
             let p = format!("{pointer}/{i}/value");
-            if crate::standin::is_secret_header(n) || holds_credential(v) {
+            let url_header = matches!(l.as_str(), "referer" | "origin" | "location");
+            if crate::standin::is_secret_header(n) || holds_credential(v, url_header) {
                 red.log.push(json!({"pointer": p, "reason": "auth-header"}));
                 Some(json!({"name": n, "value": null, "redacted": "auth-header"}))
-            } else if matches!(l.as_str(), "referer" | "origin" | "location") {
+            } else if url_header {
                 let (u, _) = safe_url(v, &p, red);
                 Some(json!({"name": n, "value": u}))
             } else {
@@ -1050,15 +1062,22 @@ mod tests {
              {"name":"X-Quoted","value":"\"ghp_abcdefghijklmnop\""},{"name":"X-Pair","value":"key=ghp_abcdefghijklmnop"},
              {"name":"X-Padded","value":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ==.c2lnbmF0dXJl"},
              {"name":"X-Padded-Pair","value":"key=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ==.c2lnbmF0dXJl"},
-             {"name":"X-Trace","value":"trace-1"}]},
+             {"name":"X-Slashed","value":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIx/jMifQ==.c2lnbmF0dXJl"},
+             {"name":"X-List","value":"proxy, Bearer abc123"},{"name":"X-Mid","value":"proxy Bearer abc123456789"},
+             {"name":"X-Named","value":"token=abc123"},
+             {"name":"X-Trace","value":"trace-1"},{"name":"X-Text","value":"run basic settings"},
+             {"name":"Location","value":"https://api.example.test/cb?token=abc123"}]},
            "response":{"status":200,"headers":[],"content":{"size":0,"mimeType":""}},"timings":{}}]}}"#;
         let v = inspect_har(har.as_bytes(), &HarOptions { limit: 50, max_entries: 1000, ..Default::default() }).unwrap();
         let headers = &v["entries"][0]["request_headers"];
-        for i in 0..9 {
+        for i in 0..13 {
             assert_eq!(headers[i]["value"], Value::Null, "header {i} kept");
             assert_eq!(headers[i]["redacted"], "auth-header");
         }
-        assert_eq!(headers[9]["value"], "trace-1");
+        assert_eq!(headers[13]["value"], "trace-1");
+        assert_eq!(headers[14]["value"], "run basic settings");
+        // A URL header keeps its URL; only the credential in the query goes.
+        assert!(headers[15]["value"].as_str().is_some_and(|u| u.starts_with("https://api.example.test/cb") && !u.contains("abc123")));
     }
 
     #[test]
