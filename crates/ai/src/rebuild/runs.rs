@@ -38,6 +38,8 @@ pub struct RunSet {
     starter: Starter,
     /// A [`keep_queue_moving`] thread is looking after the queue.
     watched: bool,
+    /// No run starts: each one queues, see [`RunSet::set_held`].
+    held: bool,
 }
 
 impl std::fmt::Debug for RunSet {
@@ -49,7 +51,7 @@ impl std::fmt::Debug for RunSet {
 impl RunSet {
     /// At most `limit` runs work at once (at least one).
     pub fn new(limit: usize) -> RunSet {
-        RunSet { limit: limit.max(1), runs: HashMap::new(), queue: VecDeque::new(), starter: Box::new(RebuildRun::start_prepared), watched: false }
+        RunSet { limit: limit.max(1), runs: HashMap::new(), queue: VecDeque::new(), starter: Box::new(RebuildRun::start_prepared), watched: false, held: false }
     }
 
     /// Start runs another way (a fork's runner, or a test's).
@@ -65,6 +67,14 @@ impl RunSet {
 
     pub fn limit(&self) -> usize {
         self.limit
+    }
+
+    /// While held, no run starts: [`RunSet::start`] queues each one and [`RunSet::poll`] starts
+    /// none from the queue. The app holds runs while an update installs, because the update
+    /// closes the app. A queued run is saved as any queued run is, and starts once runs are no
+    /// longer held.
+    pub fn set_held(&mut self, held: bool) {
+        self.held = held;
     }
 
     /// Start a run on `ws`, or queue it when `limit` are already working. A project that is
@@ -83,7 +93,7 @@ impl RunSet {
         // choices, rather than writing them back from the caller's older project snapshot.
         ws.reload()?;
         let saved = queued_request::restore(&ws, &mut opts)?;
-        if self.active() < self.limit && self.queue.is_empty() {
+        if !self.held && self.active() < self.limit && self.queue.is_empty() {
             let root = ws.root.clone();
             let run = (self.starter)(hub, ws.clone(), opts)?;
             queued_request::finished(&ws, saved.as_ref());
@@ -106,7 +116,7 @@ impl RunSet {
         for (root, run) in &mut self.runs {
             out.extend(run.poll().into_iter().map(|e| (root.clone(), e)));
         }
-        while self.active() < self.limit {
+        while !self.held && self.active() < self.limit {
             let Some((ws, opts)) = self.queue.pop_front() else { break };
             // The project as it is now (its Builder may have been changed while it waited), the copy
             // `RebuildRun::start` reads too.
@@ -166,6 +176,17 @@ impl RunSet {
         self.is_running(root) || self.position(root).is_some()
     }
 
+    /// Have the project's next builder turn start a new conversation (#2436). Refused while it's
+    /// working or waiting: a running turn keeps its conversation, and a queued run was set up
+    /// from the project as it was.
+    pub fn start_fresh_conversation(&self, ws: &mut Workspace) -> Result<(), ToolError> {
+        if self.is_busy(&ws.root) {
+            return Err(ToolError::new(ErrorCode::BadInput, "This project is building, so its builder's conversation can't be changed now.")
+                .with_remediation("Pause the build (or wait until it finishes), then ask for a new conversation."));
+        }
+        ws.start_fresh_conversation()
+    }
+
     /// How many are working.
     pub fn active(&self) -> usize {
         self.runs.values().filter(|r| r.is_running()).count()
@@ -212,7 +233,7 @@ impl RunSet {
 /// an MCP client may not call again for a while). `settings_path` is the session's config file,
 /// read when the session is busy. One thread per set at a time; it ends when the queue is empty
 /// or the engine is gone, and never waits on a busy session.
-pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, settings_path: PathBuf, every: Duration) {
+pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, settings_path: PathBuf, keys: crate::KeyStore, every: Duration) {
     {
         let mut s = set.lock().unwrap_or_else(PoisonError::into_inner);
         if s.watched || s.queue.is_empty() {
@@ -234,7 +255,7 @@ pub fn keep_queue_moving(set: &Arc<Mutex<RunSet>>, engine: &Arc<Engine>, setting
                 s.set_limit(session.settings.build.parallel);
             }
             // Each run keeps its own project's feed, so the events aren't needed here.
-            let hub = AiHub::with_stores(engine, settings_path.clone(), crate::KeyStore::system());
+            let hub = AiHub::with_stores(engine, settings_path.clone(), keys.clone());
             let _ = s.poll(&hub);
             if s.queue.is_empty() {
                 s.watched = false;
@@ -583,6 +604,31 @@ mod tests {
         set.stop_all();
     }
 
+    /// #2436: a new builder conversation can't be asked for while the project builds or waits to,
+    /// and nothing is saved; once its run is done, it can.
+    #[test]
+    fn a_new_builder_conversation_is_refused_while_the_project_builds() {
+        let d = tempfile::tempdir().unwrap();
+        let mut a = Workspace::create(d.path(), "A", "A game", TargetRef::None).unwrap();
+        let mut b = Workspace::create(d.path(), "B", "A game", TargetRef::None).unwrap();
+        let fake = StandIns::new();
+        let hub = hub();
+        let mut set = RunSet::new(1).with_starter(fake.starter());
+        set.start(&hub, a.clone(), RunOptions::default()).unwrap();
+        assert_eq!(set.start(&hub, b.clone(), RunOptions::default()).unwrap(), Started::Queued { position: 1 });
+        for ws in [&mut a, &mut b] {
+            let e = set.start_fresh_conversation(ws).unwrap_err();
+            assert!(e.message.contains("is building"), "{e:?}");
+            assert!(!Workspace::open(&ws.root).unwrap().manifest.fresh_conversation, "nothing saved for {}", ws.manifest.name);
+        }
+        fake.finish(&a.root);
+        set.poll(&hub);
+        assert!(!set.is_busy(&a.root));
+        set.start_fresh_conversation(&mut a).unwrap();
+        assert!(Workspace::open(&a.root).unwrap().manifest.fresh_conversation);
+        set.stop_all();
+    }
+
     #[test]
     fn a_queued_run_that_cannot_start_says_why() {
         let d = tempfile::tempdir().unwrap();
@@ -611,11 +657,11 @@ mod tests {
         let set = Arc::new(Mutex::new(RunSet::new(1).with_starter(fake.starter())));
         set.lock().unwrap().start(&hub, a.clone(), RunOptions::default()).unwrap();
         // Nothing waits yet, so no thread is started.
-        keep_queue_moving(&set, &hub.engine, settings_path.clone(), Duration::from_millis(5));
+        keep_queue_moving(&set, &hub.engine, settings_path.clone(), hub.keys.clone(), Duration::from_millis(5));
         assert!(!set.lock().unwrap().watched);
         set.lock().unwrap().start(&hub, b.clone(), RunOptions::default()).unwrap();
-        keep_queue_moving(&set, &hub.engine, settings_path.clone(), Duration::from_millis(5));
-        keep_queue_moving(&set, &hub.engine, settings_path, Duration::from_millis(5));
+        keep_queue_moving(&set, &hub.engine, settings_path.clone(), hub.keys.clone(), Duration::from_millis(5));
+        keep_queue_moving(&set, &hub.engine, settings_path, hub.keys.clone(), Duration::from_millis(5));
         assert!(set.lock().unwrap().watched);
         fake.finish(&a.root);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
