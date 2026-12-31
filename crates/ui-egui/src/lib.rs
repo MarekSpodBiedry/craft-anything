@@ -1116,8 +1116,14 @@ impl CraftApp {
             // changed since then over the file (another process may have changed the rest).
             // Only this copy's own edits go in: the session may have re-read config.toml since (a
             // model pick), and a stale value here mustn't undo another program's.
+            let language = self.settings.language.clone();
             self.settings.push_edits_onto(&mut s.settings);
             drop(s);
+            // Another program changed it: shown now, as if it was picked here.
+            if self.settings.language != language {
+                i18n::set_language(&self.settings.language);
+                theme::install_fonts(ctx);
+            }
             self.settings_dirty = false;
             self.view_dirty = true;
             if self.persist {
