@@ -895,6 +895,10 @@ impl Worker {
                     u.add_run_turn(*input_tokens, *output_tokens, *tokens_unknown, *cost_usd, *cost_is_estimate, first_turn);
                     if on_plan {
                         u.plan = Some(PlanUsage::record(u.plan.take(), backend, limits, crate::cli_agents::unix_now()));
+                    } else {
+                        // A record with no window has no figures to keep, and older builds saved
+                        // one for builders with no plan too (#3065).
+                        u.plan = u.plan.take().filter(|p| !p.windows.is_empty());
                     }
                 } else if clear_unstarted {
                     // A reset that failed before the run must not leave an old line under this run

@@ -74,3 +74,28 @@ fn a_turn_of_a_builder_with_no_plan_saves_no_plan() {
     assert!(usage.plan.is_none());
     assert_eq!(usage.input_tokens, 5, "the turn's tokens are still saved");
 }
+
+/// An empty record saved for such a builder by an older build is dropped by its next turn, while a
+/// coding agent's saved limits stay.
+#[test]
+fn a_turn_of_a_builder_with_no_plan_drops_only_an_empty_record() {
+    let (_dir, ws) = project();
+    let mut worker = check_worker(&ws, false);
+    worker.usage = Some(UsageClock { root: ws.root.clone(), since: Instant::now(), started: false, pending_turns: Vec::new(), on_plan: false });
+    let turn = AgentEvent::TurnDone {
+        backend: "Local".into(),
+        input_tokens: 5,
+        output_tokens: 2,
+        tokens_unknown: false,
+        cost_usd: None,
+        cost_is_estimate: false,
+    };
+    ProjectUsage::update(&ws.root, |u| u.plan = Some(PlanUsage::record(None, "Local", &[], 1))).unwrap();
+    worker.record_usage(Some(&turn), &[]);
+    assert!(ProjectUsage::read(&ws.root).known().unwrap().plan.is_none());
+
+    let window = LimitWindow { window: "five_hour".into(), ..LimitWindow::default() };
+    ProjectUsage::update(&ws.root, |u| u.plan = Some(PlanUsage::record(None, "Scripted CLI", std::slice::from_ref(&window), 1))).unwrap();
+    worker.record_usage(Some(&turn), &[]);
+    assert_eq!(ProjectUsage::read(&ws.root).known().unwrap().plan.map(|p| p.agent).as_deref(), Some("Scripted CLI"));
+}
